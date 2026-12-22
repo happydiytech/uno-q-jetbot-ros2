@@ -1,0 +1,77 @@
+### robot_localization EKF: fuse wheel odometry (translation) with the IMU
+### (heading), and own the odom -> base_link transform.
+###
+### Why: the controller board's wheel-odometry YAW is ~13.5% short (measured
+### by spinning in place and comparing accumulated heading against the IMU:
+### ~605 deg reported for ~700 deg actual). The firmware's angular_correction
+### parameter quantizes to 0.1 steps, so the ~1.05 factor needed to fix it is
+### not representable -- 1.0 leaves it 13.5% under, 1.1 overshoots to 15.5%
+### over. That heading error compounds every turn and makes SLAM scan matching
+### diverge (ghosted walls, scan/map misalignment persisting at rest).
+###
+### The IMU tracks rotation far better (~700 deg measured for a ~720 deg spin,
+### and consistently so across runs), so heading comes from the IMU and only
+### forward velocity comes from the wheels.
+###
+### The jetbot node must run with publish_odom_transform:=false so it does not
+### fight this node for ownership of odom -> base_link.
+ekf_filter_node:
+  ros__parameters:
+    frequency: 30.0
+    sensor_timeout: 0.2
+    # Ground robot: locks z, roll, pitch to zero.
+    two_d_mode: true
+    publish_tf: true
+
+    map_frame: map
+    odom_frame: odom
+    base_link_frame: base_link
+    world_frame: odom
+
+    # Matrix order per sensor is:
+    #   x,     y,     z,
+    #   roll,  pitch, yaw,
+    #   vx,    vy,    vz,
+    #   vroll, vpitch, vyaw,
+    #   ax,    ay,    az
+
+    # Wheel odometry: forward velocity ONLY, from the scale-corrected
+    # republisher (scripts/sensor_conditioning.py -- raw wheel odometry
+    # under-reports distance by ~24%). Its yaw is the broken signal we are
+    # working around, and its absolute x/y are just the integral of that same
+    # bad heading, so neither is fused. vy is excluded too -- this is a
+    # differential-drive base, so it carries no independent information.
+    odom0: /wheel/odometry_scaled
+    odom0_config: [false, false, false,
+                   false, false, false,
+                   true,  false, false,
+                   false, false, false,
+                   false, false, false]
+    odom0_differential: false
+    odom0_relative: false
+    odom0_queue_size: 10
+
+    # IMU: yaw RATE only, from the bias-corrected republisher
+    # (scripts/sensor_conditioning.py).
+    #
+    # The absolute yaw field is deliberately NOT fused. The gyro has a
+    # constant ~+0.00131 rad/s (+4.5 deg/min) bias, and the firmware's fused
+    # orientation has already integrated that drift into itself -- it cannot
+    # be corrected after the fact. The raw rate CAN be corrected, so the
+    # filter integrates a de-biased rate instead.
+    #
+    # No absolute heading reference remains, which is correct for the odom
+    # frame: odom is a relative, continuous frame by definition, and global
+    # heading is established by map -> odom from slam_toolbox/AMCL.
+    imu0: /imu/data_corrected
+    imu0_config: [false, false, false,
+                  false, false, false,
+                  false, false, false,
+                  false, false, true,
+                  false, false, false]
+    imu0_differential: false
+    imu0_relative: false
+    imu0_queue_size: 10
+    # Linear acceleration is not fused (the covariances the driver publishes
+    # for it are not trustworthy), so gravity removal is irrelevant here.
+    imu0_remove_gravitational_acceleration: true

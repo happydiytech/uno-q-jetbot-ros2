@@ -1,0 +1,37 @@
+diff --git a/include/jetbot_pro_ros2/jetbot.hpp b/include/jetbot_pro_ros2/jetbot.hpp
+index 5f55c39..f679e57 100755
+--- a/include/jetbot_pro_ros2/jetbot.hpp
++++ b/include/jetbot_pro_ros2/jetbot.hpp
+@@ -7,7 +7,7 @@
+ 
+ #include <rclcpp/rclcpp.hpp>
+ #include <geometry_msgs/msg/twist.hpp>
+-#include <tf2_geometry_msgs/tf2_geometry_msgs.h>
++#include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
+ #include <tf2/LinearMath/Quaternion.h>
+ #include <tf2_ros/transform_broadcaster.h>
+ #include <nav_msgs/msg/odometry.hpp>
+diff --git a/src/jetbot.cpp b/src/jetbot.cpp
+index cbc6b44..d4175c4 100755
+--- a/src/jetbot.cpp
++++ b/src/jetbot.cpp
+@@ -36,8 +36,17 @@ JetBot::JetBot() : Node("jetbot")
+     this->declare_parameter("ki", 120, pid_descriptor);
+     this->declare_parameter("kd", 0, pid_descriptor);
+ 
+-    rclcpp::sleep_for(20ms);
+-    SetParams(linear_correction,angular_correction);
++    // The controller board is often still settling after USB CDC-ACM
++    // enumeration, so a single fire-and-forget SetParams 20ms after opening
++    // the port is frequently dropped -- observed as the odometry correction
++    // silently not being applied on some boots (identical behaviour to
++    // correction=1.0). There is no ack for this command, so wait longer and
++    // repeat; SetParams is idempotent.
++    rclcpp::sleep_for(500ms);
++    for (int i = 0; i < 5; ++i) {
++        SetParams(linear_correction,angular_correction);
++        rclcpp::sleep_for(100ms);
++    }
+ 
+     thread_ = std::shared_ptr<std::thread>(new std::thread(&JetBot::serial_task, this));
+ 

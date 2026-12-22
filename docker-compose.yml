@@ -1,0 +1,16 @@
+services:
+  ros2:
+    build: .
+    image: ros2-jazzy-unoq:latest
+    container_name: ros2_jazzy
+    network_mode: host
+    ipc: host
+    privileged: true
+    volumes:
+      - ./ros2_ws:/ros2_ws
+      - /dev:/dev
+    environment:
+      - ROS_DOMAIN_ID=0
+    stdin_open: true
+    tty: true
+    command: bash

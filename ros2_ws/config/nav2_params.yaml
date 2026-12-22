@@ -1,0 +1,377 @@
+amcl:
+  ros__parameters:
+    # Motion-model noise. The stock 0.2 defaults declare ~20% odometry error,
+    # which is wrong for this robot: after the sensor-layer fixes, odometry
+    # measures 0.7% on translation, 0.8% on heading, and ~0 deg/min drift at
+    # rest. With 0.2 the prediction step inflated uncertainty faster than the
+    # measurement update could remove it, and AMCL's covariance GREW while
+    # driving (sigma_yaw 6.9 -> 15.4 deg over 17 updates) instead of converging.
+    #
+    # 0.05 is still ~6x more pessimistic than measured, deliberately: the
+    # calibration runs were steady-state and do not capture wheel slip on
+    # turns or over thresholds.
+    alpha1: 0.05
+    alpha2: 0.05
+    alpha3: 0.05
+    alpha4: 0.05
+    # Differential drive cannot strafe, so there is no lateral motion noise.
+    alpha5: 0.0
+    base_frame_id: "base_link"
+    beam_skip_distance: 0.5
+    beam_skip_error_threshold: 0.9
+    beam_skip_threshold: 0.3
+    do_beamskip: false
+    global_frame_id: "map"
+    lambda_short: 0.1
+    laser_likelihood_max_dist: 2.0
+    laser_max_range: 12.0
+    laser_min_range: -1.0
+    laser_model_type: "likelihood_field"
+    # 60 of the lidar's 1080 points constrains the pose weakly; raising this
+    # is what stopped AMCL's covariance from diverging. 180 was fine with
+    # localization alone (load ~1.9) but NOT with Nav2 also running -- the
+    # full stack pushed load past 20 and free RAM under 110 MB, degrading the
+    # control loop to 6 Hz. 120 keeps most of the convergence benefit at
+    # lower cost.
+    max_beams: 120
+    # Reduced from 2000: localization settled at ~9 cm / ~8 deg well within
+    # the first ~25 updates, so the extra particles were buying little on a
+    # board this memory-constrained.
+    max_particles: 1500
+    min_particles: 500
+    odom_frame_id: "odom"
+    pf_err: 0.05
+    pf_z: 0.99
+    recovery_alpha_fast: 0.0
+    recovery_alpha_slow: 0.0
+    resample_interval: 1
+    robot_model_type: "nav2_amcl::DifferentialMotionModel"
+    save_pose_rate: 0.5
+    sigma_hit: 0.2
+    tf_broadcast: true
+    transform_tolerance: 1.0
+    update_min_a: 0.2
+    update_min_d: 0.2
+    z_hit: 0.5
+    z_max: 0.05
+    z_rand: 0.5
+    z_short: 0.05
+    scan_topic: scan_retimed
+    # Map origin, i.e. where the robot was when SLAM started. This is only
+    # correct if the robot starts localization from that same physical spot,
+    # facing the same way -- otherwise publish a correction to /initialpose
+    # (RViz "2D Pose Estimate") instead of relying on this.
+    set_initial_pose: true
+    initial_pose:
+      x: 0.0
+      y: 0.0
+      z: 0.0
+      yaw: 0.0
+
+map_server:
+  ros__parameters:
+    yaml_filename: "/ros2_ws/maps/room_map.yaml"
+    topic_name: "map"
+    frame_id: "map"
+
+bt_navigator:
+  ros__parameters:
+    global_frame: map
+    robot_base_frame: base_link
+    odom_topic: /odometry/filtered
+    bt_loop_duration: 10
+    default_server_timeout: 5000
+    wait_for_service_timeout: 5000
+    action_server_result_timeout: 900.0
+    navigators: ["navigate_to_pose", "navigate_through_poses"]
+    navigate_to_pose:
+      plugin: "nav2_bt_navigator::NavigateToPoseNavigator"
+    navigate_through_poses:
+      plugin: "nav2_bt_navigator::NavigateThroughPosesNavigator"
+    error_code_names:
+      - compute_path_error_code
+      - follow_path_error_code
+
+controller_server:
+  ros__parameters:
+    controller_frequency: 10.0
+    costmap_update_timeout: 0.30
+    min_x_velocity_threshold: 0.001
+    min_y_velocity_threshold: 0.5
+    min_theta_velocity_threshold: 0.001
+    failure_tolerance: 0.3
+    progress_checker_plugins: ["progress_checker"]
+    goal_checker_plugins: ["general_goal_checker"]
+    controller_plugins: ["FollowPath"]
+    use_realtime_priority: false
+
+    progress_checker:
+      plugin: "nav2_controller::SimpleProgressChecker"
+      # 0.3 m / 10 s was the stock value and is wrong for this robot. vx_max
+      # is 0.2 m/s, so 0.3 m is 1.5 s of travel at FULL speed -- unreachable
+      # while converging near a goal, and short goals (< ~1 m) fail outright
+      # because the robot cannot move another 0.3 m once it is close.
+      # Observed: a 0.78 m goal aborted follow_path 4x and needed a spin
+      # recovery before succeeding.
+      # 0.1 m suits an 18 cm robot; 20 s absorbs the control-loop degradation
+      # this board shows under full load (measured 6.1 Hz against a 10 Hz target).
+      required_movement_radius: 0.1
+      movement_time_allowance: 20.0
+    general_goal_checker:
+      stateful: True
+      plugin: "nav2_controller::SimpleGoalChecker"
+      xy_goal_tolerance: 0.15
+      # 0.2 rad (11.5 deg) demanded more heading precision than localization
+      # can deliver: AMCL settles at sigma_yaw ~8 deg (0.14 rad), so the
+      # tolerance was barely above the uncertainty of the estimate being
+      # checked against it. 0.35 rad (20 deg) is ~2.5x sigma.
+      yaw_goal_tolerance: 0.35
+    FollowPath:
+      # Was MPPI. Replaced because it failed this robot in two ways that
+      # critic tuning kept trading against each other rather than fixing:
+      #
+      #  1. CPU. MPPI samples batch_size x time_steps trajectories every
+      #     cycle. On this 4-core board with the full stack running, the
+      #     control loop degraded to 5-6 Hz against a 10 Hz target.
+      #  2. In-place rotation. MPPI optimises trajectories and is poor at
+      #     pure rotation. On reaching a goal position it sat commanding
+      #     wz ~0.03 rad/s for ~90 s, failing the progress checker
+      #     repeatedly, until a spin recovery rotated it and the goal
+      #     immediately passed. Raising GoalAngleCritic to compensate then
+      #     suppressed forward motion instead (vx capped at 0.04 m/s over a
+      #     1.1 m goal), which is what motivated abandoning the approach.
+      #
+      # RotationShim rotates in place to face the path before handing over,
+      # and RegulatedPurePursuit is geometric -- essentially free compared
+      # with sampling, and it has explicit in-place rotation for the final
+      # heading via use_rotate_to_heading.
+      plugin: "nav2_rotation_shim_controller::RotationShimController"
+      primary_controller: "nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController"
+
+      # --- RotationShim ---
+      # Rotate in place first when the path heads off by more than ~45 deg.
+      angular_dist_threshold: 0.785
+      forward_sampling_distance: 0.5
+      rotate_to_heading_angular_vel: 0.8
+      max_angular_accel: 2.0
+      simulate_ahead_time: 1.0
+
+      # --- RegulatedPurePursuit (shares this namespace) ---
+      desired_linear_vel: 0.15
+      # Lookahead is short: the robot is ~18 cm and operates in a confined
+      # space where the nearest walls sit ~0.35 m away.
+      lookahead_dist: 0.3
+      min_lookahead_dist: 0.2
+      max_lookahead_dist: 0.5
+      lookahead_time: 1.5
+      transform_tolerance: 0.2
+      use_velocity_scaled_lookahead_dist: false
+      min_approach_linear_velocity: 0.05
+      approach_velocity_scaling_dist: 0.5
+      use_collision_detection: true
+      max_allowed_time_to_collision_up_to_carrot: 2.0
+      use_regulated_linear_velocity_scaling: true
+      use_cost_regulated_linear_velocity_scaling: true
+      regulated_linear_scaling_min_radius: 0.5
+      regulated_linear_scaling_min_speed: 0.1
+      use_fixed_curvature_lookahead: false
+      curvature_lookahead_dist: 0.25
+      # This is the piece MPPI lacked: rotate in place to the final goal
+      # heading instead of trying to reach it through forward motion.
+      use_rotate_to_heading: true
+      rotate_to_heading_min_angle: 0.5
+      allow_reversing: false
+      max_robot_pose_search_dist: 10.0
+
+local_costmap:
+  local_costmap:
+    ros__parameters:
+      update_frequency: 5.0
+      publish_frequency: 2.0
+      global_frame: odom
+      robot_base_frame: base_link
+      rolling_window: true
+      width: 3
+      height: 3
+      resolution: 0.05
+      # Circular footprint, NOT the true 18x14 cm rectangle. This robot
+      # rotates in place, and rotation sweeps the CIRCUMSCRIBED circle
+      # (sqrt(0.09^2 + 0.07^2) = 0.114 m), not the rectangle.
+      #
+      # With the rectangle, costmap_2d takes the INSCRIBED radius (0.07 m,
+      # the half-width) as the impassable threshold, so the planner would
+      # happily route within 0.08 m of an obstacle -- geometrically fine
+      # while driving straight, but the corners clip on rotation. Observed:
+      # the robot planned around a bottle correctly, then knocked it over
+      # while turning past it.
+      #
+      # 0.13 m = circumscribed 0.114 + ~1.5 cm margin.
+      robot_radius: 0.13
+      plugins: ["obstacle_layer", "inflation_layer"]
+      inflation_layer:
+        plugin: "nav2_costmap_2d::InflationLayer"
+        cost_scaling_factor: 3.0
+        # 0.3 m was far too large for this robot in this space. The footprint
+        # is ~18x14 cm (0.09 m half-length) and the nearest walls sit ~0.35 m
+        # away, so a 0.3 m inflation put the robot's footprint permanently
+        # inside inflated cost. Every MPPI trajectory then scored as
+        # near-collision and the cost-weighted average collapsed to ~zero
+        # velocity: measured cmd_vel of -0.007 m/s while trying to drive
+        # forward, with repeated "Failed to make progress" aborts.
+        # 0.15 m still leaves ~0.06 m of margin beyond the footprint.
+        inflation_radius: 0.25
+      obstacle_layer:
+        plugin: "nav2_costmap_2d::ObstacleLayer"
+        enabled: True
+        observation_sources: scan
+        scan:
+          topic: /scan_retimed
+          max_obstacle_height: 1.0
+          clearing: True
+          marking: True
+          data_type: "LaserScan"
+          raytrace_max_range: 3.0
+          raytrace_min_range: 0.0
+          obstacle_max_range: 2.5
+          obstacle_min_range: 0.0
+      static_layer:
+        plugin: "nav2_costmap_2d::StaticLayer"
+        map_subscribe_transient_local: True
+      always_send_full_costmap: True
+
+global_costmap:
+  global_costmap:
+    ros__parameters:
+      # Raised from 1.0 Hz. With RPP the controller no longer steers around
+      # obstacles itself -- avoidance depends on the PLANNER replanning once
+      # the obstacle appears in this costmap, so a 1 Hz update was a 1 second
+      # blind spot. Affordable now that MPPI's trajectory sampling is gone
+      # (load dropped ~15 -> ~5).
+      update_frequency: 3.0
+      publish_frequency: 1.0
+      global_frame: map
+      robot_base_frame: base_link
+      # Circular footprint, NOT the true 18x14 cm rectangle. This robot
+      # rotates in place, and rotation sweeps the CIRCUMSCRIBED circle
+      # (sqrt(0.09^2 + 0.07^2) = 0.114 m), not the rectangle.
+      #
+      # With the rectangle, costmap_2d takes the INSCRIBED radius (0.07 m,
+      # the half-width) as the impassable threshold, so the planner would
+      # happily route within 0.08 m of an obstacle -- geometrically fine
+      # while driving straight, but the corners clip on rotation. Observed:
+      # the robot planned around a bottle correctly, then knocked it over
+      # while turning past it.
+      #
+      # 0.13 m = circumscribed 0.114 + ~1.5 cm margin.
+      robot_radius: 0.13
+      resolution: 0.05
+      track_unknown_space: true
+      plugins: ["static_layer", "obstacle_layer", "inflation_layer"]
+      obstacle_layer:
+        plugin: "nav2_costmap_2d::ObstacleLayer"
+        enabled: True
+        observation_sources: scan
+        scan:
+          topic: /scan_retimed
+          max_obstacle_height: 1.0
+          clearing: True
+          marking: True
+          data_type: "LaserScan"
+          raytrace_max_range: 3.0
+          raytrace_min_range: 0.0
+          obstacle_max_range: 2.5
+          obstacle_min_range: 0.0
+      static_layer:
+        plugin: "nav2_costmap_2d::StaticLayer"
+        map_subscribe_transient_local: True
+      inflation_layer:
+        plugin: "nav2_costmap_2d::InflationLayer"
+        cost_scaling_factor: 3.0
+        # 0.3 m was far too large for this robot in this space. The footprint
+        # is ~18x14 cm (0.09 m half-length) and the nearest walls sit ~0.35 m
+        # away, so a 0.3 m inflation put the robot's footprint permanently
+        # inside inflated cost. Every MPPI trajectory then scored as
+        # near-collision and the cost-weighted average collapsed to ~zero
+        # velocity: measured cmd_vel of -0.007 m/s while trying to drive
+        # forward, with repeated "Failed to make progress" aborts.
+        # 0.15 m still leaves ~0.06 m of margin beyond the footprint.
+        inflation_radius: 0.25
+      always_send_full_costmap: True
+
+map_saver:
+  ros__parameters:
+    save_map_timeout: 5.0
+    free_thresh_default: 0.25
+    occupied_thresh_default: 0.65
+    map_subscribe_transient_local: True
+
+planner_server:
+  ros__parameters:
+    expected_planner_frequency: 20.0
+    planner_plugins: ["GridBased"]
+    costmap_update_timeout: 1.0
+    GridBased:
+      plugin: "nav2_navfn_planner::NavfnPlanner"
+      tolerance: 0.3
+      use_astar: false
+      allow_unknown: true
+
+smoother_server:
+  ros__parameters:
+    smoother_plugins: ["simple_smoother"]
+    simple_smoother:
+      plugin: "nav2_smoother::SimpleSmoother"
+      tolerance: 1.0e-10
+      max_its: 1000
+      do_refinement: True
+
+behavior_server:
+  ros__parameters:
+    local_costmap_topic: local_costmap/costmap_raw
+    global_costmap_topic: global_costmap/costmap_raw
+    local_footprint_topic: local_costmap/published_footprint
+    global_footprint_topic: global_costmap/published_footprint
+    cycle_frequency: 10.0
+    behavior_plugins: ["spin", "backup", "drive_on_heading", "wait"]
+    spin:
+      plugin: "nav2_behaviors::Spin"
+    backup:
+      plugin: "nav2_behaviors::BackUp"
+    drive_on_heading:
+      plugin: "nav2_behaviors::DriveOnHeading"
+    wait:
+      plugin: "nav2_behaviors::Wait"
+    local_frame: odom
+    global_frame: map
+    robot_base_frame: base_link
+    transform_tolerance: 0.1
+    simulate_ahead_time: 2.0
+    max_rotational_vel: 0.8
+    min_rotational_vel: 0.3
+    rotational_acc_lim: 2.0
+
+waypoint_follower:
+  ros__parameters:
+    loop_rate: 20
+    stop_on_failure: false
+    action_server_result_timeout: 900.0
+    waypoint_task_executor_plugin: "wait_at_waypoint"
+    wait_at_waypoint:
+      plugin: "nav2_waypoint_follower::WaitAtWaypoint"
+      enabled: True
+      waypoint_pause_duration: 200
+
+velocity_smoother:
+  ros__parameters:
+    smoothing_frequency: 20.0
+    stamp_smoothed_velocity_with_smoothing_time: False
+    scale_velocities: False
+    feedback: "OPEN_LOOP"
+    max_velocity: [0.2, 0.0, 1.2]
+    min_velocity: [-0.15, 0.0, -1.2]
+    max_accel: [1.0, 0.0, 2.0]
+    max_decel: [-1.0, 0.0, -2.0]
+    odom_topic: "/odometry/filtered"
+    odom_duration: 0.1
+    deadband_velocity: [0.0, 0.0, 0.0]
+    velocity_timeout: 1.0
